@@ -1,4 +1,4 @@
-"""Configuration for the transformer model (V1)."""
+"""Configuration for the transformer model (V2: RoPE)."""
 
 from dataclasses import dataclass
 
@@ -13,11 +13,16 @@ class TransformerConfig:
     d_ff: int = 1024
     dropout: float = 0.1
     pad_token_id: int = 0
+    rope_theta: float = 10000.0
 
     def __post_init__(self) -> None:
         if self.d_model % self.num_heads != 0:
             raise ValueError(
                 f"d_model ({self.d_model}) must be divisible by num_heads ({self.num_heads})"
+            )
+        if self.d_head % 2 != 0:
+            raise ValueError(
+                f"RoPE requires even d_head; d_model/num_heads = {self.d_head}"
             )
 
     @property

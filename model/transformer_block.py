@@ -1,4 +1,8 @@
-"""A single pre-norm transformer block: attention + MLP with residuals."""
+"""A single pre-norm transformer block: attention + MLP with residuals.
+
+The block threads RoPE ``cos``/``sin`` tables through to attention; the
+MLP is unchanged from chapter 1.
+"""
 
 import torch
 import torch.nn as nn
@@ -24,8 +28,10 @@ class TransformerBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.norm1(x), attn_mask=attn_mask)
+        x = x + self.attn(self.norm1(x), cos=cos, sin=sin, attn_mask=attn_mask)
         x = x + self.mlp(self.norm2(x))
         return x

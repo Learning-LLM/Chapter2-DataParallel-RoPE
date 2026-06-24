@@ -1,4 +1,22 @@
-"""Single-GPU training loop with AdamW, warmup + cosine decay, and grad clipping."""
+"""Multi-GPU training loop (DDP + AdamW + warmup/cosine + grad clipping + AMP).
+
+Same single-file trainer as chapter 1, with three additions for
+DistributedDataParallel:
+
+1. ``setup()`` (in ``train/distributed.py``) initialises the process
+   group and pins each rank to its ``LOCAL_RANK`` GPU. The trainer
+   wraps the model in ``DistributedDataParallel`` so gradients are
+   all-reduced inside ``backward()``.
+2. The ``DataLoader`` uses a ``DistributedSampler`` so each rank sees
+   a disjoint shard of the dataset every epoch (call ``set_epoch`` to
+   reshuffle).
+3. Only rank 0 prints log lines and writes checkpoints. The loss is
+   all-reduced across ranks so the printed number is the global mean,
+   not a single rank's local estimate.
+
+Running under a single process (no ``torchrun``) keeps the chapter-1
+behavior — the helpers in ``distributed.py`` become no-ops.
+"""
 
 from __future__ import annotations
 
@@ -9,9 +27,18 @@ from pathlib import Path
 
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.nn.parallel import DistributedDataParallel as DDP
+from torch.utils.data import DataLoader, DistributedSampler
 
 from model.transformer import Transformer
+
+from .distributed import (
+    all_reduce_mean,
+    get_rank,
+    get_world_size,
+    is_distributed,
+    is_main_process,
+)
 
 
 @dataclass
@@ -46,7 +73,7 @@ def _set_lr(optimizer: torch.optim.Optimizer, lr: float) -> None:
         group["lr"] = lr
 
 
-def _build_optimizer(model: Transformer, args: TrainArgs) -> torch.optim.AdamW:
+def _build_optimizer(model: torch.nn.Module, args: TrainArgs) -> torch.optim.AdamW:
     decay, no_decay = [], []
     for name, param in model.named_parameters():
         if not param.requires_grad:
@@ -62,18 +89,31 @@ def _build_optimizer(model: Transformer, args: TrainArgs) -> torch.optim.AdamW:
     return torch.optim.AdamW(groups, lr=args.learning_rate, betas=(args.beta1, args.beta2))
 
 
+def _log(msg: str) -> None:
+    if is_main_process():
+        print(msg, flush=True)
+
+
 def train(
     model: Transformer,
     dataset: torch.utils.data.Dataset,
     args: TrainArgs,
     device: torch.device,
 ) -> None:
-    torch.manual_seed(args.seed)
+    rank = get_rank()
+    world_size = get_world_size()
+    torch.manual_seed(args.seed + rank)
 
+    sampler = (
+        DistributedSampler(dataset, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True)
+        if is_distributed()
+        else None
+    )
     loader = DataLoader(
         dataset,
         batch_size=args.batch_size,
-        shuffle=True,
+        shuffle=(sampler is None),
+        sampler=sampler,
         num_workers=2,
         pin_memory=device.type == "cuda",
         drop_last=True,
@@ -82,21 +122,35 @@ def train(
     model.to(device)
     model.train()
 
-    optimizer = _build_optimizer(model, args)
+    if is_distributed():
+        ddp_model: torch.nn.Module = DDP(
+            model,
+            device_ids=[device.index] if device.type == "cuda" else None,
+            output_device=device.index if device.type == "cuda" else None,
+        )
+    else:
+        ddp_model = model
+
+    optimizer = _build_optimizer(ddp_model, args)
 
     amp_enabled = args.use_amp and device.type == "cuda"
     amp_dtype = torch.bfloat16 if amp_enabled and torch.cuda.is_bf16_supported() else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled and amp_dtype == torch.float16)
 
     output_dir = Path(args.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    if is_main_process():
+        output_dir.mkdir(parents=True, exist_ok=True)
 
     step = 0
+    epoch = 0
     t0 = time.time()
-    running_loss = 0.0
+    running_loss = torch.zeros((), device=device)
     running_tokens = 0
 
     while step < args.num_steps:
+        if sampler is not None:
+            sampler.set_epoch(epoch)
+        epoch += 1
         for input_ids, labels in loader:
             if step >= args.num_steps:
                 break
@@ -110,7 +164,7 @@ def train(
             optimizer.zero_grad(set_to_none=True)
 
             with torch.amp.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
-                logits = model(input_ids)
+                logits = ddp_model(input_ids)
                 loss = F.cross_entropy(
                     logits.reshape(-1, logits.size(-1)),
                     labels.reshape(-1),
@@ -119,40 +173,44 @@ def train(
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), args.grad_clip)
                 scaler.step(optimizer)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+                torch.nn.utils.clip_grad_norm_(ddp_model.parameters(), args.grad_clip)
                 optimizer.step()
 
-            running_loss += loss.item() * labels.numel()
+            running_loss += loss.detach() * labels.numel()
             running_tokens += labels.numel()
 
             if (step + 1) % args.log_every == 0:
-                avg_loss = running_loss / max(1, running_tokens)
+                global_loss = all_reduce_mean(running_loss.clone())
+                global_tokens = running_tokens * world_size
+                avg_loss = (global_loss / max(1, running_tokens)).item()
                 elapsed = time.time() - t0
-                tok_per_sec = running_tokens / max(elapsed, 1e-6)
-                print(
+                tok_per_sec = global_tokens / max(elapsed, 1e-6)
+                _log(
                     f"step {step + 1:>6d}/{args.num_steps} | "
                     f"loss {avg_loss:.4f} | "
                     f"ppl {math.exp(min(avg_loss, 20)):.2f} | "
                     f"lr {lr:.2e} | "
-                    f"{tok_per_sec:,.0f} tok/s",
-                    flush=True,
+                    f"{tok_per_sec:,.0f} tok/s (global, {world_size} ranks)"
                 )
-                running_loss = 0.0
+                running_loss.zero_()
                 running_tokens = 0
                 t0 = time.time()
 
-            if (step + 1) % args.save_every == 0:
+            if (step + 1) % args.save_every == 0 and is_main_process():
+                unwrapped = ddp_model.module if isinstance(ddp_model, DDP) else ddp_model
                 ckpt = output_dir / f"step_{step + 1}.pt"
-                torch.save({"model": model.state_dict(), "step": step + 1}, ckpt)
-                print(f"  saved checkpoint -> {ckpt}", flush=True)
+                torch.save({"model": unwrapped.state_dict(), "step": step + 1}, ckpt)
+                _log(f"  saved checkpoint -> {ckpt}")
 
             step += 1
 
-    final = output_dir / "final.pt"
-    torch.save({"model": model.state_dict(), "step": step}, final)
-    print(f"training done; final checkpoint -> {final}", flush=True)
+    if is_main_process():
+        unwrapped = ddp_model.module if isinstance(ddp_model, DDP) else ddp_model
+        final = output_dir / "final.pt"
+        torch.save({"model": unwrapped.state_dict(), "step": step}, final)
+        _log(f"training done; final checkpoint -> {final}")

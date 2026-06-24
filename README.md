@@ -1,776 +1,493 @@
-# Chapter 1 — A Transformer From Tensors to Memory
+# Chapter 2 — Rotary Position Embeddings and Data Parallelism
 
-This chapter walks through the decoder-only transformer in this repo from
-two angles:
+Chapter 1 left us with a working single-GPU decoder-only transformer.
+Two things are missing for it to look like a modern training setup:
 
-1. **Tensor flow.** How a batch of `input_ids` becomes `logits`, and what
-   shape every intermediate tensor has.
-2. **Memory accounting.** How to compute the parameter count, the
-   activation memory needed for backprop, and the full training-time
-   memory budget (parameters + gradients + optimizer state + activations).
+1. The positional embedding is the learned absolute table from the
+   original GPT-2 paper. Almost every transformer trained after 2022
+   uses **rotary positional embeddings (RoPE)** instead.
+2. The trainer is single-process. Real runs spread the batch over
+   many GPUs with **data parallelism**.
 
-Everything is written in terms of seven configuration knobs, so the
-formulas hold for *any* size of this architecture. A worked example using
-the repo's default training config sits at the end of each section so you
-can sanity-check the math.
+This chapter adds both. The model code changes are isolated to the
+positional-embedding step (now applied inside attention); the trainer
+gains a thin wrapper around `torch.distributed` and a few "rank 0
+only" guards.
 
 ## Contents
 
-- [Notation](#notation)
-- [1. Architecture](#1-architecture)
-  - [High-level data flow](#high-level-data-flow)
-  - [Inside one block (pre-norm)](#inside-one-block-pre-norm)
-- [2. From `input_ids` to `logits`](#2-from-input_ids-to-logits)
-  - [2.1 Embedding stage](#21-embedding-stage)
-  - [2.2 One transformer block](#22-one-transformer-block)
-  - [2.3 Output head](#23-output-head)
-  - [2.4 Why each dimension is what it is](#24-why-each-dimension-is-what-it-is)
-- [3. Parameter count](#3-parameter-count)
-  - [3.1 Per-component formulas](#31-per-component-formulas)
-  - [3.2 Total](#32-total)
-- [4. Activation memory](#4-activation-memory)
-  - [4.1 How autograd decides what to save](#41-how-autograd-decides-what-to-save)
-  - [4.2 Per-block activation accounting](#42-per-block-activation-accounting)
-  - [4.3 Embedding / final-norm activations](#43-embedding--final-norm-activations)
-  - [4.4 Total activation memory](#44-total-activation-memory)
-- [5. Total training memory](#5-total-training-memory)
-  - [5.1 Memory for the static (per-parameter) buffers](#51-memory-for-the-static-per-parameter-buffers)
-  - [5.2 Total memory formula](#52-total-memory-formula)
-  - [5.3 Worked example](#53-worked-example)
-  - [5.4 Knobs you can actually turn](#54-knobs-you-can-actually-turn)
-- [TL;DR formulas](#tldr-formulas)
-- [Appendix: Broadcasting](#appendix-broadcasting)
-  - [The rules](#the-rules)
-  - [The mental model](#the-mental-model)
-  - [Worked example: pairwise distances for k-means](#worked-example-pairwise-distances-for-k-means)
+- [What changed vs. chapter 1](#what-changed-vs-chapter-1)
+- [Part 1 — Rotary positional embeddings](#part-1--rotary-positional-embeddings)
+  - [Why move on from learned absolute PE](#why-move-on-from-learned-absolute-pe)
+  - [The idea: rotate Q and K by the position angle](#the-idea-rotate-q-and-k-by-the-position-angle)
+  - [Why this gives relative positional information](#why-this-gives-relative-positional-information)
+  - [Frequencies, ranges, and the choice of theta](#frequencies-ranges-and-the-choice-of-theta)
+  - [The rotate_half implementation trick](#the-rotate_half-implementation-trick)
+  - [Where it lives in this codebase](#where-it-lives-in-this-codebase)
+  - [Cost vs. learned absolute PE](#cost-vs-learned-absolute-pe)
+- [Part 2 — Data parallelism (DDP)](#part-2--data-parallelism-ddp)
+  - [Three flavors of parallelism (for context)](#three-flavors-of-parallelism-for-context)
+  - [What DDP actually does](#what-ddp-actually-does)
+  - [The DataLoader: DistributedSampler](#the-dataloader-distributedsampler)
+  - [Loss reporting and "rank 0 only"](#loss-reporting-and-rank-0-only)
+  - [Launch model: torchrun and the env-var contract](#launch-model-torchrun-and-the-env-var-contract)
+  - [What the same code does single-process](#what-the-same-code-does-single-process)
+  - [Throughput, communication, and scaling efficiency](#throughput-communication-and-scaling-efficiency)
+- [Putting it together](#putting-it-together)
 
-## Notation
+---
 
-| Symbol | Meaning | Code field |
+## What changed vs. chapter 1
+
+| Area | Chapter 1 | Chapter 2 |
 | --- | --- | --- |
-| `B` | batch size | `--batch-size` |
-| `S` | sequence length | `config.max_seq_len` / `--seq-len` |
-| `V` | vocabulary size | `config.vocab_size` |
-| `D` | hidden / model dimension | `config.d_model` |
-| `H` | number of attention heads | `config.num_heads` |
-| `Dh = D / H` | per-head dimension | `config.d_head` |
-| `F` | MLP inner dimension | `config.d_ff` |
-| `L` | number of transformer blocks | `config.num_layers` |
-| `bp` | bytes per parameter element (2 for bf16/fp16, 4 for fp32) | — |
+| Positional embedding | Learned absolute, added to the residual stream once in `Transformer.forward` | RoPE, applied to Q and K inside each attention layer |
+| `model/positional_embedding.py` | `LearnedPositionalEmbedding` | _removed_ — see `model/rotary_embedding.py` |
+| `model/attention.py` forward signature | `(x, attn_mask=None)` | `(x, cos, sin, attn_mask=None)` |
+| `model/transformer_block.py` forward signature | `(x, attn_mask=None)` | `(x, cos, sin, attn_mask=None)` |
+| `model/transformer.py` | builds `(S, D)` PE table, sums into `x` | builds one `RotaryEmbedding` and threads `(cos, sin)` through the blocks |
+| `model/config.py` | — | new `rope_theta: float = 10000.0` |
+| Trainer | single process | DDP — replicates model on each rank, all-reduces grads in `backward()` |
+| `train/trainer.py` | builds `DataLoader` with `shuffle=True` | uses `DistributedSampler` when distributed; only rank 0 prints/saves; loss is all-reduced before logging |
+| `train/distributed.py` | — | new — small wrapper around `torch.distributed` |
+| `train/train.py` | `python -m train.train ...` | same command for single-process; `torchrun --nproc_per_node=N -m train.train ...` for multi-GPU |
+| Memory formula | `M ≈ 16 P + A_total` | unchanged per-rank — DDP replicates parameters, so each rank pays the full `16 P` |
 
-Throughout, the **worked example** uses the values currently in
-[train/train.py](train/train.py): `B = 8`, `S = 256`, `D = 256`, `H = 4`,
-`Dh = 64`, `F = 1024`, `L = 4`, `V = 50257` (GPT-2 tokenizer).
-
----
-
-## 1. Architecture
-
-### High-level data flow
-
-```
-input_ids                                 logits
-(B, S)                                   (B, S, V)
-   │                                          ▲
-   ▼                                          │
-┌─────────────────┐                  ┌─────────────────┐
-│ Token Embedding │                  │ LM Head (tied)  │
-│   (V, D)        │                  │   weight = E^T  │
-└────────┬────────┘                  └────────▲────────┘
-         │ (B, S, D)                          │ (B, S, D)
-         ▼                                    │
-       (+)  ◀── Positional Embedding   ┌──────┴───────┐
-         │      (S_max, D), learned    │  LayerNorm   │
-         │ (B, S, D)                   │   (final)    │
-         ▼                             └──────▲───────┘
-   ┌───────────┐                              │ (B, S, D)
-   │  Dropout  │                              │
-   └─────┬─────┘                ┌─────────────┴────────────┐
-         │ (B, S, D)            │                          │
-         ▼                      │                          │
-   ┌────────────────────────────┴────┐                     │
-   │  TransformerBlock  × L          │                     │
-   │  (pre-norm: attn + MLP)         │ ────────────────────┘
-   └─────────────────────────────────┘
-```
-
-Each box is one file:
-
-| Component | File |
-| --- | --- |
-| Token embedding + assembly + LM head | [model/transformer.py](model/transformer.py) |
-| Learned positional embedding | [model/positional_embedding.py](model/positional_embedding.py) |
-| One transformer block (pre-norm) | [model/transformer_block.py](model/transformer_block.py) |
-| Multi-head attention | [model/attention.py](model/attention.py) |
-| MLP (feed-forward) | [model/mlp.py](model/mlp.py) |
-| Hyperparameter dataclass | [model/config.py](model/config.py) |
-
-### Inside one block (pre-norm)
-
-```
-        x  ── shape (B, S, D)
-        │
-        ├──────────────────────────┐
-        │                          │
-        ▼                          │ residual
-   ┌─────────┐                     │
-   │ LayerNorm                     │
-   └────┬────┘                     │
-        │                          │
-        ▼                          │
-   ┌────────────────────┐          │
-   │ MultiHeadAttention │          │
-   └────┬───────────────┘          │
-        │                          │
-        ▼                          │
-       (+) ◀──────────────────────-┘
-        │
-        ├──────────────────────────┐
-        │                          │
-        ▼                          │ residual
-   ┌─────────┐                     │
-   │ LayerNorm                     │
-   └────┬────┘                     │
-        │                          │
-        ▼                          │
-   ┌─────────┐                     │
-   │   MLP   │                     │
-   └────┬────┘                     │
-        │                          │
-        ▼                          │
-       (+) ◀──────────────────────-┘
-        │
-        ▼
-        y  ── shape (B, S, D)
-```
-
-Pre-norm means the LayerNorm sits *inside* each residual branch
-(`y = x + sublayer(LN(x))`), which is more stable than the original
-post-norm formulation.
+The architecture's parameter formula (Section 3.2 of Chapter 1) loses
+the `S_max · D` term from the absolute positional embedding table, but
+gains a *non-trainable* `2 · S_max · d_head` buffer (the cached `cos`
+and `sin` tables) which doesn't show up in `P` at all.
 
 ---
 
-## 2. From `input_ids` to `logits`
+## Part 1 — Rotary positional embeddings
 
-We walk through the forward pass tensor by tensor. Every shape is given
-symbolically; a column on the right uses the worked-example numbers.
+### Why move on from learned absolute PE
 
-### 2.1 Embedding stage
+The chapter-1 setup has a `(S_max, D)` learnable matrix that adds
+position information to the residual stream once, before block 0. Three
+real problems with that:
 
-| Step | Operation | Output shape | Worked example |
-| --- | --- | --- | --- |
-| 0 | `input_ids` (int64) | `(B, S)` | `(8, 256)` |
-| 1 | `token_embedding[input_ids]` — lookup row `id` from `(V, D)` | `(B, S, D)` | `(8, 256, 256)` |
-| 2 | `+ positional_embedding[0:S]` — add `(S, D)` broadcast over batch | `(B, S, D)` | `(8, 256, 256)` |
-| 3 | `Dropout(p)` | `(B, S, D)` | `(8, 256, 256)` |
+1. **It learns positions, including unused ones.** Row `t` of the table
+   is only updated when the training data actually produces a sequence
+   that reaches position `t`. Long-context fine-tunes are full of dead
+   rows.
+2. **It generalizes poorly past `S_max`.** Going from a 1k pretrain
+   context to a 4k fine-tune means inventing 3k new randomly initialised
+   rows the model has never seen.
+3. **It gives absolute information, not relative.** What the attention
+   computation actually wants is "how far apart are these two tokens",
+   not "what's the absolute index of each."
 
-After step 3 we have the residual stream `x ∈ (B, S, D)` that every block
-receives and updates.
+RoPE addresses all three at once. There are no learnable parameters
+(the `cos`/`sin` tables are deterministic functions of position); the
+function is defined for any position you can compute it for; and the
+math is set up so that `q · k` after rotation depends on the *offset*
+`m - n` between the two positions.
 
-### 2.2 One transformer block
+### The idea: rotate Q and K by the position angle
 
-`x → LN1 → Attention → +x → LN2 → MLP → +`
-
-**LayerNorm 1.** Normalizes the last axis, applies learnable scale and bias.
-
-| Output shape | `(B, S, D)` |
-
-**Multi-head attention** ([model/attention.py](model/attention.py)):
-
-**Attention mask.** The `attn_mask` added in step (d) below is built once
-per forward pass in [model/transformer.py](model/transformer.py) as an
-*additive* mask: `0` for positions that may attend, `-inf` for positions
-that must be blocked. After being added to `scores`, the `-inf` entries
-become exactly `0` after `softmax`. The mask is the sum of two pieces:
-
-1. **Causal mask** — a `(S, S)` matrix with `0` on and below the diagonal
-   and `-inf` strictly above it, unsqueezed to `(1, 1, S, S)` so it
-   broadcasts over batch and heads:
-
-   ```python
-   m = torch.full((S, S), float("-inf"), device=device)
-   causal = torch.triu(m, diagonal=1).unsqueeze(0).unsqueeze(0)  # (1, 1, S, S)
-   ```
-
-   This enforces autoregression: query `i` can only attend to keys
-   `0..i`. Row `i` of `scores` ends up with `-inf` in every column
-   `j > i`, so softmax assigns zero probability to future tokens.
-
-2. **Padding mask** — only built when an `attention_mask` of shape
-   `(B, S)` is passed in (`1` = real token, `0` = pad). It is inverted
-   so pads become `-inf`, then unsqueezed over the head and *query*
-   axes so each query sees the same per-batch column mask:
-
-   ```python
-   pad = (1.0 - attention_mask.float())          # (B, S),  1 at pad
-   pad = pad.unsqueeze(1).unsqueeze(2)           # (B, 1, 1, S)
-   pad = pad.masked_fill(pad.bool(), float("-inf"))
-   ```
-
-   Broadcasting on dims 1 and 2 (`H` and `S_query`) means: for every
-   batch element, every head, every query position, any *key column* `j`
-   that is a pad receives `-inf`. No real or pad query ever attends to
-   a pad key.
-
-3. **Combine** — `attn_mask = causal + pad`, final shape `(B, 1, S, S)`
-   (or `(1, 1, S, S)` if no padding mask was given). Adding works
-   because `0 + 0 = 0`, `0 + -inf = -inf`, `-inf + -inf = -inf` — a
-   position is blocked if it is *either* in the future *or* a pad key.
-
-   | Output shape | Worked example |
-   | --- | --- |
-   | `(B, 1, S, S)` (broadcasts over `H`) | `(8, 1, 256, 256)` |
-
-   Note this code never builds a *query*-side padding mask: rows that
-   correspond to pad queries still produce a valid softmax distribution,
-   but those positions are excluded from the loss by `labels = -100`
-   (or by the packed-dataset construction that has no padding at all —
-   see [train/dataset.py](train/dataset.py)).
-
-| Step | Operation | Output shape | Worked example |
-| --- | --- | --- | --- |
-| a | `q_proj(x)`, `k_proj(x)`, `v_proj(x)` — each `Linear(D, D)` | `(B, S, D)` × 3 | `(8, 256, 256)` × 3 |
-| b | `_split_heads` — reshape `(B, S, D) → (B, S, H, Dh) → (B, H, S, Dh)` | `(B, H, S, Dh)` × 3 | `(8, 4, 256, 64)` × 3 |
-| c | `scores = Q @ Kᵀ / √Dh` | `(B, H, S, S)` | `(8, 4, 256, 256)` |
-| d | `scores += attn_mask` (causal + padding) | `(B, H, S, S)` | `(8, 4, 256, 256)` |
-| e | `attn = softmax(scores, dim=-1)` | `(B, H, S, S)` | `(8, 4, 256, 256)` |
-| f | `attn = Dropout(attn)` | `(B, H, S, S)` | `(8, 4, 256, 256)` |
-| g | `context = attn @ V` | `(B, H, S, Dh)` | `(8, 4, 256, 64)` |
-| h | `_merge_heads` — reshape back | `(B, S, D)` | `(8, 256, 256)` |
-| i | `out_proj(context)` — `Linear(D, D)` | `(B, S, D)` | `(8, 256, 256)` |
-| j | `Dropout` (residual dropout) | `(B, S, D)` | `(8, 256, 256)` |
-
-Add the residual: `x = x + attention_output`. Shape still `(B, S, D)`.
-
-**LayerNorm 2** → `(B, S, D)`.
-
-**MLP** ([model/mlp.py](model/mlp.py)):
-
-| Step | Operation | Output shape | Worked example |
-| --- | --- | --- | --- |
-| a | `fc1(x)` — `Linear(D, F)` | `(B, S, F)` | `(8, 256, 1024)` |
-| b | `GELU` | `(B, S, F)` | `(8, 256, 1024)` |
-| c | `Dropout` | `(B, S, F)` | `(8, 256, 1024)` |
-| d | `fc2(x)` — `Linear(F, D)` | `(B, S, D)` | `(8, 256, 256)` |
-| e | `Dropout` | `(B, S, D)` | `(8, 256, 256)` |
-
-Add the residual: still `(B, S, D)`.
-
-After `L` blocks, shape is still `(B, S, D)`.
-
-### 2.3 Output head
-
-| Step | Operation | Output shape | Worked example |
-| --- | --- | --- | --- |
-| 1 | Final `LayerNorm` | `(B, S, D)` | `(8, 256, 256)` |
-| 2 | `lm_head(x)` — `Linear(D, V, bias=False)` whose weight is tied to the token embedding matrix | `(B, S, V)` | `(8, 256, 50257)` |
-
-The `(B, S, V)` tensor is the logits used for cross-entropy.
-
-### 2.4 Why each dimension is what it is
-
-* `B`, `S` are dataloader choices.
-* `D` is preserved by attention (the projections are `D → D`) and by the
-  MLP (the residual sum requires the sub-block to project back to `D`).
-* `F > D` — the MLP first widens to give the position-wise transform
-  capacity, then projects back.
-* `(B, H, S, S)` — the attention matrix is the only tensor whose memory
-  scales as `S²` rather than `S`. This is where long-context models pay.
-
----
-
-## 3. Parameter count
-
-This section gives a closed-form expression for `P_total` as a function
-of `(V, S_max, D, H, F, L)`. We then apply it to the worked example.
-
-The model is built in [model/transformer.py](model/transformer.py):
+For a single feature pair `(x[2i], x[2i+1])` at position `m`, RoPE
+applies a 2-D rotation by angle `m · θ_i`:
 
 ```
-token_embedding    : Embedding(V, D)              ─ shared with lm_head
-positional_embedding: Embedding(S_max, D)         ─ learned
-[ block × L ]      : LayerNorm + Attention + LayerNorm + MLP
-final_norm         : LayerNorm(D)
-lm_head            : Linear(D, V, bias=False)     ─ weight tied to E
+[ x'[2i]   ]   [ cos(m θ_i)   -sin(m θ_i) ] [ x[2i]   ]
+[ x'[2i+1] ] = [ sin(m θ_i)    cos(m θ_i) ] [ x[2i+1] ]
 ```
 
-### 3.1 Per-component formulas
+The angle scales linearly with the position `m`, and each feature pair
+`i ∈ {0, …, d_head/2 − 1}` gets its own frequency `θ_i`. So a `d_head`
+vector gets split into `d_head/2` independent 2-D rotations, each at a
+different frequency. Concatenating the rotated pairs back together
+gives the rotated vector — same shape, same norm, just rotated in each
+2-D subspace.
 
-**Token embedding** — one matrix of shape `(V, D)`:
+This rotation is applied to **Q and K only**, after the head split,
+inside attention (see `model/attention.py`). V is left alone. Why only
+Q and K? Because positional information enters attention through the
+dot-product score — that's the only place the model gets to compare
+positions.
 
-```
-P_emb = V · D
-```
+### Why this gives relative positional information
 
-**Positional embedding (learned)** — one matrix of shape `(S_max, D)`:
-
-```
-P_pos = S_max · D
-```
-
-> If you swap back to sinusoidal positional encoding, `P_pos = 0`
-> (it is a buffer, not a parameter).
-
-**LayerNorm(D)** — affine `weight` + `bias`, both of length `D`:
-
-```
-P_LN = 2 · D
-```
-
-**Attention** ([model/attention.py:22-25](model/attention.py#L22-L25)) — four
-`Linear(D, D, bias=True)` layers (`q_proj`, `k_proj`, `v_proj`, `out_proj`):
+Let `q_m` be the query at position `m` and `k_n` the key at position
+`n`. After rotation, in each 2-D feature pair the rotated query is
+`R(mθ_i) q_m^{(i)}` and the rotated key is `R(nθ_i) k_n^{(i)}`. Their
+dot product per pair:
 
 ```
-P_attn = 4 · (D² + D) = 4 D² + 4 D
+(R(mθ_i) q_m^{(i)}) · (R(nθ_i) k_n^{(i)})
+    = q_m^{(i)} · R(mθ_i)^T R(nθ_i) k_n^{(i)}
+    = q_m^{(i)} · R((n − m) θ_i) k_n^{(i)}
 ```
 
-**MLP** ([model/mlp.py:10-11](model/mlp.py#L10-L11)) —
-`Linear(D, F, bias=True)` then `Linear(F, D, bias=True)`:
+The rotation matrices are orthogonal, so the product
+`R(mθ_i)^T R(nθ_i) = R((n − m) θ_i)` depends *only on the offset*
+`n − m`. Sum over pairs to get the full `q · k` score:
 
 ```
-P_mlp = (D·F + F) + (F·D + D) = 2 D F + F + D
+score(q_m, k_n) = Σ_i q_m^{(i)} · R((n − m) θ_i) k_n^{(i)}
+                = f(q_m, k_n, n − m)
 ```
 
-**One block** (two LayerNorms + attention + MLP):
+That is the formal statement of "RoPE gives relative position info."
+Same `(q, k)` content at different absolute positions but the same
+offset → same score.
+
+### Frequencies, ranges, and the choice of theta
+
+The frequency for the i-th pair is
 
 ```
-P_block = 2 · P_LN + P_attn + P_mlp
-        = 4D + (4 D² + 4 D) + (2 D F + F + D)
-        = 4 D² + 2 D F + 9 D + F
+θ_i = theta^(-2i / d_head),   i = 0, 1, …, d_head/2 − 1
 ```
 
-**LM head** — `Linear(D, V, bias=False)` whose `.weight` is reassigned to
-the token-embedding tensor at
-[model/transformer.py:39](model/transformer.py#L39):
-
-```
-P_lm_head = 0   (weight-tied, no extra parameters)
-```
-
-### 3.2 Total
-
-```
-┌──────────────────────────────────────────────────────────────────┐
-│  P_total = V·D + S_max·D + L · (4 D² + 2 D F + 9 D + F) + 2 D    │
-└──────────────────────────────────────────────────────────────────┘
-```
-
-Two useful regimes:
-
-* **Embedding-dominated** (small models, large vocab): `V·D` dwarfs
-  everything else.
-* **Block-dominated** (large `L`): `L · (4 D² + 2 D F)` dominates.
-  Within that, `4 D²` (attention) vs. `2 D F` (MLP) determines whether
-  the MLP or attention is "larger" — for the common `F = 4D` choice,
-  `2DF = 8D²`, so MLPs are 2× the attention parameters.
-
-
----
-
-## 4. Activation memory
-
-"Activation memory" is the memory used by the **intermediate tensors that
-must be retained from the forward pass so that backward can use them to
-compute gradients**. It does *not* include the parameters or their
-gradients — that comes in the next section. It scales with `B`, `S`, `L`,
-and (critically) with `S²` because of the attention matrix.
-
-### 4.1 How autograd decides what to save
-
-For a layer `y = f(x)`, PyTorch's autograd saves whichever of `x` and `y`
-is needed to compute `dx = dy · ∂f/∂x`. Some common rules:
-
-| Layer | What gets saved (per call) | Bytes (bf16 = 2 B/elem) |
-| --- | --- | --- |
-| `Linear(in, out, bias=…)` | the input tensor | `2 · numel(input)` |
-| `LayerNorm(D)` | the input tensor (mean/var are cheap scalars per row) | `2 · numel(input)` + small |
-| `GELU` | the input tensor | `2 · numel(input)` |
-| `Dropout(p)` | the boolean mask | `1 · numel(input)` (bool mask) |
-| Matmul (in attention) | both operands | `2 · numel(A) + 2 · numel(B)` |
-| `softmax` | the *output* tensor (probabilities) | `2 · numel(output)` |
-| Residual add | nothing extra (gradients flow to both branches) | `0` |
-
-Reshapes / transposes / `_split_heads` / `_merge_heads` save only a
-*view*, not new memory.
-
-### 4.2 Per-block activation accounting
-
-The block executes `x → LN1 → MHA → +x → LN2 → MLP → +`. We list every
-saved tensor with its shape and bf16 byte cost. Let
-`E_D = 2·B·S·D`, `E_F = 2·B·S·F`, `E_S² = 2·B·H·S²` denote the bf16 byte
-costs of the three "shape families".
-
-**Attention sub-block:**
-
-| # | Saved by | Tensor | Shape | bf16 bytes |
-| --- | --- | --- | --- | --- |
-| 1 | `LN1` backward | LN1 input (= block input) | `(B, S, D)` | `E_D` |
-| 2 | `q_proj`, `k_proj`, `v_proj` backward | LN1 output (shared input) | `(B, S, D)` | `E_D` |
-| 3 | `Q @ Kᵀ` backward | `Q` | `(B, H, S, Dh) ≡ (B, S, D)` | `E_D` |
-| 4 | `Q @ Kᵀ` backward | `K` | `(B, H, S, Dh) ≡ (B, S, D)` | `E_D` |
-| 5 | `attn @ V` backward | `V` | `(B, H, S, Dh) ≡ (B, S, D)` | `E_D` |
-| 6 | `softmax` backward | softmax probabilities | `(B, H, S, S)` | `E_S²` |
-| 7 | attention `Dropout` backward | bool mask | `(B, H, S, S)` | `½ E_S²` (bool = 1 B) |
-| 8 | `attn @ V` backward | `attn` (= 6) | shared with 6 | — |
-| 9 | `out_proj` backward | context = attn @ V | `(B, S, D)` | `E_D` |
-| 10 | residual `Dropout` backward | bool mask | `(B, S, D)` | `½ E_D` |
-
-**MLP sub-block:**
-
-| # | Saved by | Tensor | Shape | bf16 bytes |
-| --- | --- | --- | --- | --- |
-| 11 | `LN2` backward | LN2 input (= post-attn residual) | `(B, S, D)` | `E_D` |
-| 12 | `fc1` backward | LN2 output | `(B, S, D)` | `E_D` |
-| 13 | `GELU` backward | fc1 output | `(B, S, F)` | `E_F` |
-| 14 | first `Dropout` backward | bool mask | `(B, S, F)` | `½ E_F` |
-| 15 | `fc2` backward | dropout output | `(B, S, F)` | `E_F` |
-| 16 | second `Dropout` backward | bool mask | `(B, S, D)` | `½ E_D` |
-
-Summing within one block:
-
-```
-A_block = (7 E_D)           ← rows 1–5, 9, 11–12 are (B, S, D) tensors
-        + (1.0 E_D)         ← residual + final dropout masks (rows 10, 16: ½+½)
-        + (2 E_F)           ← fc1 output and dropout-out tensor (rows 13, 15)
-        + (0.5 E_F)         ← first MLP dropout mask (row 14)
-        + (1.5 E_S²)        ← softmax probs + attention dropout mask (rows 6+7)
-```
-
-Cleaning up:
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│  A_block ≈ 8 · E_D + 2.5 · E_F + 1.5 · E_S²        (bf16)    │
-│         =  16 · B·S·D + 5 · B·S·F + 3 · B·H·S²    bytes      │
-└──────────────────────────────────────────────────────────────┘
-```
-
-> The exact coefficient (here: 16 / 5 / 3) varies by ±1 between
-> references depending on whether you count the dropout masks, whether
-> `LayerNorm` saves the input or the normalized output, and whether
-> attention and projection are fused. Don't fixate on it — what matters
-> is the *shape* of the formula: linear in `D`, linear in `F`, and
-> quadratic in `S`.
-
-### 4.3 Embedding / final-norm activations
-
-Outside the blocks, we keep:
-
-* The dropped-out post-embedding residual stream that feeds block 0:
-  `(B, S, D) → E_D` bytes, plus a dropout mask `½ E_D`.
-* The input to the final `LayerNorm`: `E_D`.
-* The input to the LM head: `E_D`.
-* The `logits` `(B, S, V)`: `2 · B · S · V` bytes (this is *big* if `V` is
-  large — for the worked example, `2·8·256·50257 ≈ 196 MB`).
-
-These contribute:
-
-```
-A_outside ≈ 3.5 · E_D + 2 · B · S · V
-```
-
-### 4.4 Total activation memory
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│  A_total ≈ L · (16 B S D + 5 B S F + 3 B H S²)               │
-│           + 3.5 · (2 B S D) + 2 B S V        bytes (bf16)    │
-└──────────────────────────────────────────────────────────────┘
-```
-
-For fp32 forward (no AMP), multiply the bf16 terms by 2 (drop the bool
-mask factors of ½ — masks are still 1 byte either way).
-
----
-
-## 5. Total training memory
-
-To do one optimizer step we need, in addition to activations:
-
-1. **Parameters** themselves (the weights).
-2. **Gradients** of the loss with respect to each parameter.
-3. **Optimizer state** — for Adam, two extra tensors per parameter
-   (first moment `m`, second moment `v`).
-4. **Activations** for backward (Section 4).
-5. Small overhead for input batches, attention masks, RNG, framework
-   bookkeeping (usually < 1 % of the rest).
-
-We give the formula for the most common configuration —
-**AdamW with mixed-precision (bf16 forward, fp32 master weights)** — and
-then table the alternatives.
-
-### 5.1 Memory for the static (per-parameter) buffers
-
-Define `P = P_total` (Section 3). Then for each storage role, the memory
-is `P × bytes_per_role`.
-
-**Mixed-precision AdamW** ([train/trainer.py](train/trainer.py) uses AMP):
-
-| Role | Dtype | Bytes / param | Why |
-| --- | --- | --- | --- |
-| Weights used in forward | bf16 | `2` | what the kernels read |
-| Gradients | bf16 | `2` | accumulated during backward |
-| Master weights | fp32 | `4` | the "source of truth" updated by AdamW |
-| Adam first moment `m` | fp32 | `4` | running mean of gradients |
-| Adam second moment `v` | fp32 | `4` | running variance of gradients |
-| **Total per parameter** | | **`16`** | |
-
-
-> Note that **mixed-precision AdamW and pure-fp32 AdamW take the same
-> total** — 16 bytes/param. Mixed precision mainly saves on 
-> *activation* memory, not parameter memory.
-
-**What lives in fp32 vs low precision.** Mixed precision is really about
-*forward/backward compute* and *activation memory*; the per-parameter
-total is unchanged (see note above). There are two common implementation
-styles, and they store *different* per-parameter buffers even though
-both sum to 16 bytes/param:
-
-The table earlier in this section describes the explicit-master-copy
-style. **This codebase uses autocast**
-([train/trainer.py:87–124](train/trainer.py#L87)): the model's parameters
-stay fp32 throughout, and `torch.amp.autocast(dtype=amp_dtype)` decides
-per-op which intermediates to compute in `amp_dtype` (bf16 when the GPU
-supports it, fp16 otherwise).
-
-Inside an autocast region PyTorch keeps an op-level allowlist:
-
-| Computation | Runs in | Why |
-| --- | --- | --- |
-| `Linear` / `matmul` (Q, K, V projections, MLP, LM head) | bf16 | matmul kernels run at full tensor-core throughput in bf16 and accumulate in fp32 internally |
-| Batched matmul (`Q @ Kᵀ`, `attn @ V`) | bf16 | same |
-| `softmax`, `log_softmax`, `cross_entropy` | fp32 | exponentials and log-sum-exp overflow and lose precision in bf16/fp16 |
-| `LayerNorm`, `RMSNorm` | fp32 | mean/var reductions and `1/√var` need fp32 precision |
-| Element-wise (`GELU`, `add`, `dropout`) | inherits input dtype | cheap, numerically forgiving |
-| Loss reduction, `clip_grad_norm_`, optimizer step | fp32 | applied to fp32 grads/params outside the autocast block |
-
-Each saved activation inherits the dtype of the op that produced it.
-For one block under bf16 autocast in this repo, the activation table
-from Section 4.2 reads as:
-
-| Saved tensor | Dtype | Why |
-| --- | --- | --- |
-| Block input `x` (residual stream) | bf16 | output of the previous `out_proj` / `fc2` (`Linear`) |
-| `LN1` / `LN2` input | bf16 | the residual stream is bf16 |
-| `LN1` / `LN2` output (= input to projections) | fp32 | LayerNorm upcasts |
-| `Q`, `K`, `V` | bf16 | output of `Linear` |
-| Softmax probabilities | fp32 | softmax upcasts |
-| Attention dropout mask | bool (1 B) | dtype-independent |
-| Context = `attn @ V` | bf16 | batched matmul output |
-| `out_proj` / `fc1` / `fc2` outputs | bf16 | `Linear` outputs |
-| `GELU` input (= `fc1` output) | bf16 | element-wise inherits |
-| Activation gradients (during backward) | same dtype as the corresponding forward tensor | autograd casts as needed |
-| Weight gradients in `param.grad` | fp32 | leaf parameter is fp32, so the accumulator is fp32 |
-| Logits, loss | fp32 | cross-entropy upcasts |
-
-This is why **mixed precision roughly halves activation memory** (the
-`E_D` and `E_F` rows in Section 4.2's table are 2 B/elem instead of
-4 B/elem) but **does not shrink the per-parameter total** in Section
-5.1 above. The fp32 islands (LayerNorm output, softmax probabilities)
-were the cheaper part of the activation budget to begin with, so the
-halving is close to total even though it isn't literal.
-
-**`bf16` vs `fp16`.** Both use 16-bit storage, but they trade off
-range vs precision differently. `bf16` matches fp32's 8-bit exponent
-(same overflow/underflow range, less mantissa precision) and so needs
-no loss scaling; `fp16` has a much narrower exponent range, so
-gradients silently underflow to zero without help. The fix is loss
-scaling: `torch.amp.GradScaler` keeps a single fp32 scalar `s` that
-multiplies the loss before `.backward()` and is undone before the
-optimizer step ([train/trainer.py:89](train/trainer.py#L89), enabled
-only on the fp16 path). It costs ~4 bytes total — negligible — but it
-*is* extra state when running fp16.
-
-### 5.2 Total memory formula
-
-```
-┌──────────────────────────────────────────────────────────────────┐
-│  M_total =  P · bytes_per_param_role_sum   (Section 5.1)         │
-│           + A_total                         (Section 4)          │
-│           + overhead   (≪ either of the above)                   │
-└──────────────────────────────────────────────────────────────────┘
-```
-
-Equivalent compact form for mixed-precision AdamW:
-
-```
-  M_total ≈ 16 · P                   ← weights + grads + master + m + v
-          + A_total(B, S, …)         ← activation memory
-          + O(B·S·V) bookkeeping     ← logits, loss, cross-entropy intermediates
-```
-
-### 5.3 Worked example
-
-`P = 16,090,880` (Section 3.3), mixed-precision AdamW, `A_total ≈ 296 MiB`
-(Section 4.5):
-
-| Component | Formula | Value |
-| --- | --- | --- |
-| Weights (bf16) | `2 P` | `30.7 MiB` |
-| Gradients (bf16) | `2 P` | `30.7 MiB` |
-| Master weights (fp32) | `4 P` | `61.4 MiB` |
-| Adam `m` (fp32) | `4 P` | `61.4 MiB` |
-| Adam `v` (fp32) | `4 P` | `61.4 MiB` |
-| **Parameter-bound total** | `16 P` | **`245.6 MiB`** |
-| Activations | Section 4.5 | **`≈ 296 MiB`** |
-| **Grand total** | | **`≈ 540 MiB`** |
-
-So this 16 M-parameter model trains comfortably on a single GPU at
-`B = 8, S = 256`. The activation memory and the parameter-state memory
-are roughly the same order — typical for small-to-medium models. As `P`
-grows and `S` stays modest, the `16 P` term dominates. As `S` grows,
-the activations (with their `S²` factor) come to dominate.
-
-### 5.4 Knobs you can actually turn
-
-| Knob | What it scales | When to reach for it |
-| --- | --- | --- |
-| Lower batch size `B` | activations linearly | OOM during training |
-| Lower seq len `S` | activations roughly quadratically | OOM, or you don't need long context |
-| Activation checkpointing | recompute the `(B, S, F)` and `(B, H, S²)` tensors during backward — saves most of `A_total`, costs extra forward FLOPs | training large models on small GPUs |
-| Smaller optimizer (SGD vs Adam) | from `16 P` to `12 P` or `8 P` | parameter memory pressure |
-| ZeRO / sharded optimizer states | divides optimizer state by data-parallel world size | multi-GPU training |
-| Mixed precision (bf16 / fp16) | activations roughly halve; parameter total unchanged (see 5.1) | almost always on modern GPUs |
-
----
-
-## TL;DR formulas
-
-```
-P_total   = V·D + S_max·D + L·(4D² + 2DF + 9D + F) + 2D
-
-A_block   ≈ 16 B S D + 5 B S F + 3 B H S²            (bytes, bf16)
-A_total   ≈ L · A_block + 7 B S D + 2 B S V          (bytes, bf16)
-
-M_total   ≈ 16 · P_total + A_total                   (bytes, mixed-prec AdamW)
-```
-
----
-
-## Appendix: Broadcasting
-
-Many of the shape juggles in this chapter (adding a `(1, 1, S, S)`
-causal mask to a `(B, H, S, S)` score tensor, adding a `(B, 1, 1, S)`
-padding mask, broadcasting a `(S, D)` positional embedding over the
-batch) rely on **broadcasting**. The rules are short, the mental model
-is short, and once both click, a lot of code stops looking magical.
-
-### The rules
-
-Given two tensors `A` of shape `(a_n, …, a_1)` and `B` of shape
-`(b_m, …, b_1)`, NumPy / PyTorch decide whether they can be combined
-element-wise by aligning their shapes **from the right** and applying
-these rules at each aligned axis:
-
-1. If both sizes are equal, fine.
-2. If one of the sizes is `1`, fine — that axis is *broadcast* (the
-   same value is reused along it).
-3. If one of the tensors has fewer dims than the other, the missing
-   leading dims are treated as size `1` (rule 2 then applies to them).
-4. Otherwise, error.
-
-The output shape at each axis is `max(a_i, b_i)`. No data is copied —
-the broadcast axis is implemented by setting its stride to `0`, so the
-same memory is reread.
-
-Tiny example:
-
-```
-A: shape (3,)        → aligned as (1, 1, 3)
-B: shape (4, 1, 3)   → already (4, 1, 3)
-A + B: shape         →          (4, 1, 3)
-```
-
-### The mental model
-
-> A size-`1` axis means *"this dimension is free — the same value will
-> be reused everywhere along it."* The way you choose which axes get
-> broadcast against which is by inserting size-`1` axes in the right
-> positions, using `unsqueeze(d)` or the equivalent indexing trick
-> `x[:, None, :]`.
-
-This is exactly what the attention-mask construction does:
-
-```
-causal_mask :  (   1, 1, S, S)   ← broadcasts over batch and heads
-key_padding :  (B,    1, 1, S)   ← broadcasts over heads and query axis
-sum         :  (B,    1, S, S)   ← (B, 1, S, S), then added to scores (B, H, S, S)
-```
-
-Each `1` is a deliberate "broadcast me along this axis" marker.
-
-### Worked example: pairwise distances for k-means
-
-A clean illustration of the same idea. You have
-
-* `points` of shape `(D, F)` — `D` points in `F`-dim feature space,
-* `centroids` of shape `(C, F)` — `C ≪ D` cluster centers,
-
-and you want `dists` of shape `(D, C)` where `dists[i, j]` is the
-Euclidean distance from point `i` to centroid `j`. The naive double
-`for` loop is `O(D·C)` Python overhead. Broadcasting collapses it to
-one expression:
+with `theta = 10000` by default (a convention inherited from the
+original sinusoidal embedding paper).
+
+- The smallest-i pair `(x[0], x[1])` rotates at frequency `θ_0 = 1` —
+  fast rotations, sees fine-grained position differences.
+- The largest-i pair rotates at frequency `theta^{-(d_head − 2)/d_head}`
+  — extremely slow rotations, looks almost like a constant across the
+  context.
+
+The half-life of `θ_i` is `π / θ_i`. The fast pairs encode local
+position (distinguishing offsets of 1, 2, 3 tokens); the slow pairs
+encode coarse position (distinguishing offsets of hundreds or
+thousands).
+
+If you want to extend the context (e.g. pretrain at 4k, fine-tune at
+32k) without retraining from scratch, the standard trick is
+**RoPE scaling**: increase `theta` (e.g. to 500000) or apply NTK-aware
+interpolation so that the slow pairs cover the new range without
+"wrapping around." Models like LLaMA 3 and Mistral do exactly this.
+The `rope_theta` knob in `model/config.py` is the entry point.
+
+### The rotate_half implementation trick
+
+Computing `d_head / 2` independent 2-D rotations as a literal loop or
+as a `(d/2, 2, 2)` matmul would be slow and clumsy. The LLaMA / HF
+trick is to:
+
+1. Split `x` along the last dim into two halves: `x = [x1 | x2]`,
+   each of size `d_head / 2`.
+2. Build `cos` and `sin` tables of shape `(S, d_head)` where the same
+   frequency angles are duplicated across the two halves
+   (`emb = cat(angles, angles)` in code).
+3. Compute `x · cos + rotate_half(x) · sin`, where
+   `rotate_half([x1 | x2]) = [-x2 | x1]`.
+
+This implements exactly the 2-D rotation, pair-by-pair, in a single
+elementwise multiply per term — no loops, fully fusable on the GPU.
+Concretely, in `model/rotary_embedding.py`:
 
 ```python
-import torch
+def _rotate_half(x):
+    half = x.shape[-1] // 2
+    x1 = x[..., :half]
+    x2 = x[..., half:]
+    return torch.cat((-x2, x1), dim=-1)
 
-# Insert size-1 axes so the two operands align as (D, 1, F) and (1, C, F).
-diff   = points[:, None, :] - centroids[None, :, :]   # (D, C, F)
-sq_dist = (diff ** 2).sum(dim=-1)                     # (D, C)
-dists  = sq_dist.sqrt()                               # (D, C)
-
-# k-means assignment: nearest centroid per point.
-assignments = sq_dist.argmin(dim=1)                   # (D,)
+def apply_rotary_emb(x, cos, sin):
+    return x * cos + _rotate_half(x) * sin
 ```
 
-What happens shape-wise:
+Note that this "rotate the two halves against each other" convention
+pairs `(x[i], x[i + d/2])`, not `(x[2i], x[2i+1])`. It is a permutation
+of the per-pair convention from the original paper — equivalent up to a
+fixed reordering of the feature axis, but more efficient on hardware.
+
+The cached tables (built once in `RotaryEmbedding.__init__`) are:
 
 ```
-points[:,  None, :]  : (D, 1, F)
-centroids[None, :, :]: (1, C, F)
-align from the right :   D  1  F
-                         1  C  F
-                       ----------
-broadcast output     :   D  C  F
+inv_freq[i] = 1 / theta^(i / half)         i = 0, …, half − 1
+angles[t, i] = t · inv_freq[i]             t = 0, …, max_seq_len − 1
+emb         = concat(angles, angles)        shape (max_seq_len, d_head)
+cos_cached  = cos(emb), sin_cached = sin(emb)
 ```
 
-The `(D, 1, F)` tensor reuses each point along the `C` axis (its stride
-on that axis is `0`); the `(1, C, F)` tensor reuses each centroid along
-the `D` axis. Their elementwise difference materializes a `(D, C, F)`
-tensor where row `i`, slot `j` holds `points[i] - centroids[j]`. One
-sum over the last axis gives squared distances; one sqrt gives the
-real thing.
+stored via `register_buffer(..., persistent=False)` so they:
 
-Two important caveats — both worth knowing because they come up
-constantly:
+- move with `model.to(device)`,
+- are *not* saved into `state_dict` (they are recomputable),
+- are *not* trainable parameters (`P` is unchanged by RoPE).
 
-1. **The intermediate `(D, C, F)` tensor is real memory.** For
-   `D = 10⁶`, `C = 100`, `F = 128` in fp32, that's `~51 GB`. The
-   broadcast itself is free (zero-stride view), but the *result of the
-   subtraction* is a fresh tensor of the broadcast shape. Profile
-   accordingly.
+### Where it lives in this codebase
 
-2. **For k-means and friends you don't actually need that
-   intermediate.** Use the algebraic identity
-   `‖x − c‖² = ‖x‖² + ‖c‖² − 2·x·c`, which only needs a matmul:
+| Module | What it owns |
+| --- | --- |
+| `model/rotary_embedding.py` | `RotaryEmbedding` (cached `cos`, `sin`) and `apply_rotary_emb` |
+| `model/transformer.py` | builds *one* `RotaryEmbedding` and calls `cos, sin = self.rotary(seq_len)` once per forward |
+| `model/transformer_block.py` | threads `(cos, sin)` from the top model into attention |
+| `model/attention.py` | applies `apply_rotary_emb` to Q and K *after* the head split, *before* the score matmul |
+
+A single rotary module at the model level (rather than one per layer)
+avoids duplicating the `(max_seq_len, d_head)` buffer `L` times. The
+tables broadcast naturally over batch and heads:
+
+```
+q              : (B, H, S, d_head)
+cos / sin      :       (S, d_head)        broadcasts → (1, 1, S, d_head)
+rotated q      : (B, H, S, d_head)
+```
+
+### Cost vs. learned absolute PE
+
+| Resource | Learned absolute PE | RoPE |
+| --- | --- | --- |
+| Trainable parameters | `+ S_max · D` | `0` |
+| Non-trainable buffer | `0` | `2 · S_max · d_head` (cos, sin tables, fp32) |
+| Forward FLOPs | one `(B, S, D)` add | two elementwise mul + add on `(B, H, S, d_head)` for Q and K |
+| Activation memory saved | `(B, S, D)` add input | RoPE outputs (`q_rot`, `k_rot`) replace Q and K (same shape) |
+| Generalises past `S_max`? | no (random new rows) | yes (deterministic, can be scaled) |
+| Encodes | absolute position | relative offset in the dot product |
+
+For the chapter-1 worked example (`D = 256`, `S = 256`, `H = 4`,
+`d_head = 64`), the RoPE buffer is `2 · 256 · 64 · 4 B = 128 KiB` —
+negligible.
+
+---
+
+## Part 2 — Data parallelism (DDP)
+
+### Three flavors of parallelism (for context)
+
+Before diving into DDP, the three things people mean when they say
+"parallelism":
+
+| Flavor | What's split across devices | What's replicated |
+| --- | --- | --- |
+| **Data parallel (DDP)** | the batch | the entire model + optimizer state |
+| **Tensor / model parallel** | individual layers' weight tensors (rows/columns of matmuls) | the batch is replicated across the tensor-parallel group |
+| **Pipeline parallel** | the sequence of layers (block 0 on GPU 0, block 1 on GPU 1, …) | each block is owned by exactly one rank |
+| **FSDP / ZeRO-3** | optimizer state, gradients, and parameters are sharded across data-parallel ranks; reassembled on the fly per layer | nothing fully replicated |
+
+This chapter implements only **DDP** — the simplest of the three, and
+the one to reach for first whenever the model fits on a single device.
+DDP is what you use to *scale throughput*, not what you use to make a
+too-big model fit. (For that, you need tensor or pipeline parallelism,
+or FSDP.)
+
+### What DDP actually does
+
+The PyTorch implementation, in three steps:
+
+1. **Replicate** the model on every rank. After
+   `DistributedDataParallel(model)`, every rank has its own complete
+   copy of the parameters, gradients, and optimizer state. There is no
+   parameter sharding.
+2. **Shard the batch** across ranks via `DistributedSampler`. With
+   `world_size = N`, rank `r` sees indices `r, r + N, r + 2N, …` (or
+   a shuffled version per epoch). Each rank's local batch is the
+   per-rank micro-batch; the **global batch** is the per-rank batch
+   times `world_size`.
+3. **All-reduce gradients** inside `backward()`. As soon as a
+   parameter's gradient is computed on the local rank, DDP fires off a
+   non-blocking `all_reduce(SUM, then divide by world_size)` for that
+   gradient. By the time `backward()` returns, every rank has an
+   identical, averaged copy of every gradient — so the subsequent
+   `optimizer.step()` produces identical parameter updates on every
+   rank, and the replicas stay in sync.
+
+In code (`train/trainer.py`):
+
+```python
+ddp_model = DDP(model, device_ids=[device.index], output_device=device.index)
+# ... forward / loss / backward as before; DDP fires the all-reduce
+#     during backward() automatically.
+```
+
+Two important details to internalize:
+
+- **Bucketing.** DDP doesn't all-reduce every parameter independently.
+  Gradients are grouped into "buckets" (default 25 MB). When a bucket
+  fills, its all-reduce fires asynchronously and overlaps with the
+  ongoing backward computation. This is what makes scaling efficient —
+  most of the comms is hidden behind compute.
+- **The forward pass is local.** Each rank computes its own logits and
+  loss on its own micro-batch independently. There is no comm during
+  forward. Comm only happens in `backward()` (gradients), in any
+  explicit `dist.all_reduce` calls you add (logging), and in DDP's
+  initial parameter broadcast at construction time.
+
+### The DataLoader: DistributedSampler
+
+The default `DataLoader(shuffle=True)` would have every rank shuffle
+*the entire dataset* independently — meaning ranks would see
+overlapping batches, and the effective epoch would be much shorter than
+intended. The fix:
+
+```python
+sampler = DistributedSampler(
+    dataset, num_replicas=world_size, rank=rank,
+    shuffle=True, drop_last=True,
+)
+loader = DataLoader(
+    dataset, batch_size=args.batch_size,
+    shuffle=False,       # the sampler handles shuffling
+    sampler=sampler,
+    drop_last=True,
+)
+```
+
+Two contracts to honor:
+
+1. Pass `shuffle=False` to `DataLoader` *when* you give it a sampler.
+   They're mutually exclusive.
+2. Call `sampler.set_epoch(epoch)` at the start of every epoch so the
+   shuffle is different across epochs but consistent across ranks. We
+   do this in `train/trainer.py` at the top of the outer `while` loop.
+
+`drop_last=True` is the safe default: the last incomplete batch is
+dropped, guaranteeing every rank sees the same number of steps. Without
+it, ranks can desync (some finish early), which deadlocks the
+`all_reduce` in the next step.
+
+### Loss reporting and "rank 0 only"
+
+Two patterns that show up everywhere:
+
+1. **Only rank 0 prints, only rank 0 saves checkpoints.** Otherwise
+   you get duplicate logs and races on the checkpoint file:
 
    ```python
-   x2 = (points    ** 2).sum(dim=1, keepdim=True)   # (D, 1)
-   c2 = (centroids ** 2).sum(dim=1, keepdim=True).T # (1, C)
-   sq_dist = x2 + c2 - 2.0 * points @ centroids.T   # (D, C)
+   if is_main_process():
+       print("step …", flush=True)
+       torch.save({"model": ddp_model.module.state_dict(), …}, ckpt)
    ```
 
-   Here every operand and intermediate is at most `(D, C)`. This is
-   what `torch.cdist(points, centroids)` does under the hood, plus a
-   sqrt and a clamp to avoid tiny negatives from floating-point error.
-   You only fall back to the explicit `(D, C, F)` broadcast form when
-   the per-coordinate `diff` tensor is what you actually want
-   (e.g. for the centroid update step in k-means, where you need to
-   accumulate the points themselves, not just their distances).
+   Use `ddp_model.module` to get the unwrapped underlying model when
+   saving — the DDP wrapper adds a `module.` prefix to the keys
+   otherwise, which makes loading awkward.
 
-The same `unsqueeze`-and-broadcast pattern appears everywhere in deep
-learning — adding a bias to a batched activation, computing pairwise
-similarities (attention is literally a softmax over pairwise
-similarities), masking, multi-head reshapes. Once you start seeing
-`None` / `unsqueeze` as "insert a free axis here," the rest of the
-code reads itself.
+2. **All-reduce the loss before logging it.** Each rank only has its
+   own micro-batch's loss; if rank 0 prints its local loss, the number
+   is noisy at small batch sizes. The fix is one `all_reduce`:
+
+   ```python
+   loss_for_log = loss.detach().clone()
+   dist.all_reduce(loss_for_log, op=dist.ReduceOp.SUM)
+   loss_for_log /= world_size
+   ```
+
+   This is what `all_reduce_mean` in `train/distributed.py` does.
+
+### Launch model: torchrun and the env-var contract
+
+PyTorch's distributed runtime communicates via a small set of
+environment variables that **must** be set the same way in every
+process:
+
+| Env var | Meaning |
+| --- | --- |
+| `WORLD_SIZE` | total number of processes across all nodes |
+| `RANK` | global rank of this process (`0 … WORLD_SIZE − 1`) |
+| `LOCAL_RANK` | rank of this process on its own node (= the GPU index to use) |
+| `MASTER_ADDR` | hostname / IP of rank 0 (the rendezvous point) |
+| `MASTER_PORT` | TCP port on `MASTER_ADDR` used for rendezvous |
+
+You almost never set these by hand. **`torchrun`** does it for you:
+
+```bash
+torchrun --standalone --nproc_per_node=8 -m train.train ...
+```
+
+`--standalone` means single-node (no rendezvous endpoint needed);
+`--nproc_per_node=8` says spawn 8 processes, one per GPU. Each child
+process gets the env vars above filled in, calls
+`dist.init_process_group(backend="nccl")` (in `setup()`), and reads
+`LOCAL_RANK` to pin itself to the right GPU.
+
+For multi-node, set `--nnodes` / `--node_rank` / `--rdzv_endpoint`;
+otherwise the script is unchanged. See `train/README.md` for the
+exact command.
+
+### What the same code does single-process
+
+If you just run `python -m train.train`, none of the distributed env
+vars are set. `is_distributed()` returns `False` (it reads
+`WORLD_SIZE` from the environment, defaulting to `"1"`), and:
+
+- `setup()` skips `init_process_group` and returns a normal `cuda` or
+  `cpu` device.
+- The `DataLoader` is built with `shuffle=True` and no sampler — the
+  same code path as chapter 1.
+- `DDP` is not applied (`ddp_model is model`).
+- `is_main_process()` is `True`, so all logging and saving still work.
+- `all_reduce_mean` is a no-op.
+
+So the chapter-2 trainer is a strict superset of chapter 1: identical
+behavior when you run it the same way, and DDP behavior the moment
+`torchrun` is in front of it. This is the right way to write
+distributed code — branch on `is_distributed()` in one or two helpers
+and keep the training loop itself flat.
+
+### Throughput, communication, and scaling efficiency
+
+A rough cost model for DDP. Let `B_local` be the per-rank batch, `N`
+be the world size, `T_step` the time of one local forward+backward
+without comm, and `T_comm` the time to all-reduce one full set of
+gradients.
+
+```
+T_step_DDP ≈ max(T_step, T_step + T_comm − T_overlap)
+            ≈ T_step  +  max(0, T_comm − T_overlap)
+```
+
+`T_overlap` is the fraction of comm that fits behind compute thanks to
+DDP's bucketed all-reduce. In practice on NVLink-connected GPUs this
+is most of `T_comm`, and DDP scales near-linearly until you hit
+inter-node bandwidth limits or small-batch overhead.
+
+The communication volume per step is roughly `2 · 16 · P` bytes — a
+factor of 2 because all-reduce is implemented as reduce-scatter +
+all-gather, each of which moves `~P` bytes — times the gradient
+element size (here `2 B` for bf16 grads, or `4 B` if you kept them
+fp32; see Chapter 1 §5.1 for the dtype layout).
+
+For very large models, this `2 · grad_bytes` overhead dominates and
+you switch to **FSDP / ZeRO-3**, which shards parameters and grads
+across ranks (so each rank only owns `P / N` of the optimizer state)
+at the cost of an extra all-gather in forward and reduce-scatter in
+backward. That's a topic for a later chapter.
+
+---
+
+## Putting it together
+
+A representative single-node 8-GPU run:
+
+```bash
+cd Chapter2-DataParallel-RoPE
+pip install -r requirements.txt
+
+torchrun --standalone --nproc_per_node=8 -m train.train \
+    --num-steps 2000 \
+    --batch-size 8 \
+    --seq-len 256 \
+    --d-model 512 --num-heads 8 --num-layers 8 --d-ff 2048 \
+    --rope-theta 10000
+```
+
+What this does:
+
+1. Spawns 8 processes, one per GPU, each running `train.train.main`.
+2. Each process initialises the process group, builds the dataset
+   (`PackedTextDataset` is cheap to redo on every rank — alternatively
+   you'd build it once and broadcast), constructs a `Transformer` with
+   RoPE, wraps it in `DDP`, and starts looping.
+3. Per step: each rank sees 8 sequences of length 256 (its own shard);
+   global batch is `8 × 8 = 64`. Forward + loss are independent per
+   rank. Backward fires all-reduce on bucketed gradients. AdamW step
+   runs locally on the all-reduced grads — every rank's weights move
+   in lockstep.
+4. Every 20 steps rank 0 prints a log line with the all-reduced mean
+   loss and the global tokens/sec.
+5. Every 500 steps rank 0 writes a checkpoint of the *unwrapped*
+   model's `state_dict()` to `./checkpoints/`.
+
+The chapter-1 memory formulas still apply *per rank*: each rank pays
+the full `16 P` parameter budget plus its own activation memory. DDP
+is the right tool when scaling out throughput; the moment the model
+itself stops fitting on one device, you escalate to FSDP, tensor
+parallelism, or pipeline parallelism.

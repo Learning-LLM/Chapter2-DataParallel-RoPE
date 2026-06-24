@@ -1,10 +1,21 @@
-"""Decoder-only transformer language model (V1)."""
+"""Decoder-only transformer language model (V2: RoPE).
+
+The differences vs. chapter 1:
+
+* The learned absolute positional embedding is gone. Positions are
+  injected by RoPE inside attention (see ``model/rotary_embedding.py``
+  and ``model/attention.py``).
+* One ``RotaryEmbedding`` lives on the top-level ``Transformer`` and its
+  ``cos``/``sin`` tables are passed through each block on every forward
+  pass. This keeps the lookup tables in a single ``register_buffer`` and
+  avoids per-layer duplication.
+"""
 
 import torch
 import torch.nn as nn
 
 from .config import TransformerConfig
-from .positional_embedding import LearnedPositionalEmbedding
+from .rotary_embedding import RotaryEmbedding
 from .transformer_block import TransformerBlock
 
 
@@ -16,8 +27,10 @@ class Transformer(nn.Module):
         self.token_embedding = nn.Embedding(
             config.vocab_size, config.d_model, padding_idx=config.pad_token_id
         )
-        self.positional_embedding = LearnedPositionalEmbedding(
-            config.d_model, config.max_seq_len
+        self.rotary = RotaryEmbedding(
+            d_head=config.d_head,
+            max_seq_len=config.max_seq_len,
+            theta=config.rope_theta,
         )
         self.embed_dropout = nn.Dropout(config.dropout)
 
@@ -74,8 +87,9 @@ class Transformer(nn.Module):
         device = input_ids.device
 
         x = self.token_embedding(input_ids)
-        x = self.positional_embedding(x)
         x = self.embed_dropout(x)
+
+        cos, sin = self.rotary(seq_len)
 
         attn_mask = self._causal_mask(seq_len, device)
         if attention_mask is not None:
@@ -85,7 +99,7 @@ class Transformer(nn.Module):
             attn_mask = attn_mask + key_padding
 
         for block in self.blocks:
-            x = block(x, attn_mask=attn_mask)
+            x = block(x, cos=cos, sin=sin, attn_mask=attn_mask)
 
         x = self.final_norm(x)
         logits = self.lm_head(x)

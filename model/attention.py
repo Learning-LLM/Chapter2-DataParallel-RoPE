@@ -1,10 +1,12 @@
-"""Standard multi-head scaled dot-product self-attention."""
+"""Multi-head scaled dot-product self-attention with rotary positional embeddings."""
 
 import math
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+from .rotary_embedding import apply_rotary_emb
 
 
 class MultiHeadAttention(nn.Module):
@@ -42,12 +44,17 @@ class MultiHeadAttention(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Compute multi-head self-attention.
+        """Compute multi-head self-attention with RoPE applied to Q and K.
 
         Args:
             x: Input tensor of shape (batch, seq_len, d_model).
+            cos: RoPE cosine table of shape (seq_len, d_head),
+                broadcastable to (1, 1, seq_len, d_head).
+            sin: RoPE sine table, same shape as ``cos``.
             attn_mask: Optional additive mask broadcastable to
                 (batch, num_heads, seq_len, seq_len). Positions set to
                 ``-inf`` are masked out.
@@ -58,6 +65,9 @@ class MultiHeadAttention(nn.Module):
         q = self._split_heads(self.q_proj(x))
         k = self._split_heads(self.k_proj(x))
         v = self._split_heads(self.v_proj(x))
+
+        q = apply_rotary_emb(q, cos, sin)
+        k = apply_rotary_emb(k, cos, sin)
 
         scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.d_head)
         if attn_mask is not None:
